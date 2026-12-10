@@ -1,0 +1,154 @@
+name: Build All-in-One Tsukihime APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - "app/release-signing.jks"
+      - "**.md"
+  workflow_dispatch:
+    inputs:
+      portable_zip_url:
+        description: "离线便携包 Portable.zip 下载直链"
+        required: true
+        default: "https://github.com/heruixii/tsukihime-remake-web-all-ages/releases/download/v1.9.5-all-ages/Tsukihime-Remaster-AllAges-v1.9.5-Portable.zip"
+      version_tag:
+        description: "发布的 APK 版本标签"
+        required: true
+        default: "v1.9.5"
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: 编译一体式直装 APK (含全部音画资源)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: 释放云端构建机多余预装磁盘空间 (保障 1.35GB 大包充裕空间)
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost || true
+          df -h
+
+      - name: 检出 Android 工程源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 配置 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: 确认或首次生成固定签名证书 (保障后续升级覆盖安装不丢存档)
+        run: |
+          if [ -f "app/release-signing.jks" ]; then
+            echo "Found existing app/release-signing.jks — APK signature will remain identical for seamless upgrades."
+          else
+            echo "Generating persistent release keystore app/release-signing.jks..."
+            keytool -genkeypair -v \
+              -keystore app/release-signing.jks \
+              -storetype PKCS12 \
+              -alias tsukihime \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "tsukihime_allages_2026" \
+              -keypass "tsukihime_allages_2026" \
+              -dname "CN=Tsukihime Remaster Fan APK, OU=Community, O=Tsukiweb, L=Tokyo, ST=Tokyo, C=JP"
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add app/release-signing.jks
+            git commit -m "chore: persist release signing keystore for save-preserving APK upgrades [skip ci]" || true
+            git push || echo "Notice: Could not push keystore back to branch (protected branch or detached HEAD), continuing build."
+          fi
+
+      - name: 下载并注入 1.31GB 离线资源包 (Portable.zip -> assets/www)
+        env:
+          ZIP_URL: ${{ inputs.portable_zip_url || 'https://github.com/heruixii/tsukihime-remake-web-all-ages/releases/download/v1.9.5-all-ages/Tsukihime-Remaster-AllAges-v1.9.5-Portable.zip' }}
+        run: |
+          set -euo pipefail
+          echo "Downloading offline portable package from: $ZIP_URL"
+          curl -fL --retry 5 --retry-delay 5 -o /tmp/portable.zip "$ZIP_URL"
+          ls -lh /tmp/portable.zip
+
+          mkdir -p /tmp/portable_extract
+          unzip -q /tmp/portable.zip -d /tmp/portable_extract
+          # Free 1.31 GB immediately after extraction
+          rm -f /tmp/portable.zip
+
+          INDEX_FILE=$(find /tmp/portable_extract -maxdepth 4 -type f -name "index.html" | head -n 1)
+          if [ -z "$INDEX_FILE" ]; then
+            echo "::error::未能在 Portable.zip 中找到 index.html，请检查下载链接是否正确！"
+            exit 1
+          fi
+
+          WEB_ROOT=$(dirname "$INDEX_FILE")
+          echo "Detected web application root: $WEB_ROOT"
+
+          rm -rf app/src/main/assets/www
+          mkdir -p app/src/main/assets
+          mv "$WEB_ROOT" app/src/main/assets/www
+          rm -rf /tmp/portable_extract
+
+          # Remove desktop server scripts if any were inside the web root
+          rm -rf app/src/main/assets/www/server 2>/dev/null || true
+
+          echo "Injected web assets summary:"
+          ls -la app/src/main/assets/www
+          du -sh app/src/main/assets/www
+
+      - name: 接受 Android SDK 许可协议
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          fi
+
+      - name: 配置 Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: 编译正式签名一体式 APK (assembleRelease)
+        run: |
+          gradle assembleRelease --no-daemon --stacktrace
+
+          APK_SRC=$(find app/build/outputs/apk/release -maxdepth 2 -name "*.apk" | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "::error::未找到编译生成的 Release APK！"
+            exit 1
+          fi
+
+          VER="${{ inputs.version_tag || 'v1.9.5' }}"
+          OUT_NAME="Tsukihime-Remaster-AllAges-${VER}.apk"
+          mkdir -p release_out
+          mv "$APK_SRC" "release_out/$OUT_NAME"
+          ls -lh "release_out/$OUT_NAME"
+          echo "APK_PATH=release_out/$OUT_NAME" >> "$GITHUB_ENV"
+          echo "APK_NAME=$OUT_NAME" >> "$GITHUB_ENV"
+          echo "REL_TAG=${VER}-apk-build-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+
+      - name: 自动发布 APK 到本仓库 GitHub Releases (支持 2GB 内直连下载)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$REL_TAG" "$APK_PATH" \
+            --title "月姬 · 重制版 全年龄离线直装 APK ($REL_TAG)" \
+            --notes "## 月姬 · 重制版（全年龄一体式离线 Android APK）
+
+          - **安装包文件**：\`$APK_NAME\`（已内置全部高清立绘、CG、4 套原声带、9508 条日语语音及双语注音数据，**装完即玩，无需联网，无需额外放数据包**）
+          - **存档完美继承**：
+            1. 在旧网页版或电脑版导出的 \`.thfull\`（全量进度+设置）或 \`.thweb\`（单档）文件传到手机后，可在游戏内 **「设置 → 高级 → 导入数据」** 一键导入继承；
+            2. 也可在手机上按一次 **返回手势/返回键** 呼出快捷菜单选择 **「导入外部存档」**，或直接在手机文件管理器中点击 \`.thfull\` 文件选择用本应用打开；
+            3. 支持游戏内随时导出 \`.thfull\` 到手机本地目录，且每次切后台自动静默落盘防丢档；后续新版本直接覆盖安装即可保留全部存档。"
+
+          echo "### 🎉 APK 编译与发布成功！" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **文件名**：\`$APK_NAME\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **下载位置**：请点击本仓库右侧或顶部的 **[Releases (发行版)](../../releases/tag/$REL_TAG)** 页面直接下载 \`.apk\` 到手机安装！" >> "$GITHUB_STEP_SUMMARY"
