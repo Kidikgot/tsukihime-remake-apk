@@ -1,0 +1,12 @@
+.gradle/
+build/
+app/build/
+release_out/
+local.properties
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+# Keep placeholder index.html in git, ignore locally unpacked massive assets if someone tests locally
+app/src/main/assets/www/*
+!app/src/main/assets/www/index.html
